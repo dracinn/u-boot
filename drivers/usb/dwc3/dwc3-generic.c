@@ -12,8 +12,10 @@
 #include <asm/gpio.h>
 #include <dm/device_compat.h>
 #include <dm/lists.h>
+#include <linux/bitfield.h>
 #include <linux/delay.h>
 #include <linux/usb/gadget.h>
+#include <generic-phy.h>
 #include <power/regulator.h>
 #include <usb/xhci.h>
 #include "core.h"
@@ -47,6 +49,8 @@ static int dwc3_generic_probe(struct udevice *dev,
 	struct dwc3_generic_plat *plat = dev_get_plat(dev);
 	struct dwc3 *dwc3 = &priv->dwc3;
 	struct dwc3_glue_data *glue = dev_get_plat(dev->parent);
+	const struct dwc3_glue_ops *ops =
+		(const struct dwc3_glue_ops *)dev_get_driver_data(dev->parent);
 	int __maybe_unused index;
 	ofnode __maybe_unused node;
 
@@ -118,6 +122,12 @@ static int dwc3_generic_probe(struct udevice *dev,
 	if (device_is_compatible(dev->parent, "rockchip,rk3399-dwc3"))
 		reset_deassert_bulk(&glue->resets);
 
+	if (ops && ops->glue_pre_init) {
+		rc = ops->glue_pre_init(dev->parent, mode);
+		if (rc)
+			return rc;
+	}
+
 	priv->base = map_physmem(plat->base, DWC3_OTG_REGS_END, MAP_NOCACHE);
 	dwc3->regs = priv->base + DWC3_GLOBALS_REGS_START;
 
@@ -126,6 +136,9 @@ static int dwc3_generic_probe(struct udevice *dev,
 		unmap_physmem(priv->base, MAP_NOCACHE);
 		return rc;
 	}
+
+	if (ops && ops->glue_post_init)
+		ops->glue_post_init(dev->parent, mode);
 
 	return 0;
 }
@@ -519,6 +532,115 @@ struct dwc3_glue_ops rk_ops = {
 	.glue_get_ctrl_dev = dwc3_flat_dt_get_ctrl_dev,
 };
 
+/*
+ * Apple Silicon DWC3 glue.
+ *
+ * "apple,t*-dwc3" nodes are flat: the node *is* the DWC3, and a second
+ * reg region ("dwc3-apple", offsets >= 0xcd00) carries Apple-specific
+ * glue registers. The DWC3 core soft reset in dwc3_init() clears them,
+ * so they are programmed from ->glue_post_init after dwc3_init() —
+ * matching Linux drivers/usb/dwc3/dwc3-apple.c, where
+ * dwc3_apple_setup_cio() runs after dwc3_apple_core_init().
+ *
+ * Bring-up order (mirroring dwc3-apple.c):
+ *   1. Resets deasserted (wrapper probe deasserts <&atcphy> in bulk)
+ *   2. PHYs powered (dwc3_setup_phy in the child probe)
+ *   3. USB2 PHY switched to device/host mode (->glue_pre_init) — the
+ *      DWC3 must not touch the USB2 PHY before this
+ *   4. DWC3 core init / soft reset (dwc3_init in the child probe)
+ *   5. Apple CIO registers programmed (->glue_post_init)
+ *   6. gadget/host starts
+ * Power domains (ps_atc*_usb) and the DART IOMMUs in the node are handled
+ * automatically by the driver core via power-domains/iommus properties.
+ */
+#define APPLE_DWC3_REGS_START			0xcd00
+
+#define APPLE_DWC3_CIO_LFPS			0xcd38
+#define APPLE_DWC3_CIO_LFPS_VALUE		0xf800f80
+#define APPLE_DWC3_CIO_BW_NGT			0xcd3c
+#define APPLE_DWC3_CIO_BW_NGT_VALUE		0xfc00fc0
+#define APPLE_DWC3_CIO_LINK_TIMER		0xcd40
+#define APPLE_DWC3_CIO_PENDING_HP_TIMER		GENMASK(23, 16)
+#define APPLE_DWC3_CIO_PENDING_HP_TIMER_VALUE	0x14
+#define APPLE_DWC3_CIO_PM_LC_TIMER		GENMASK(15, 8)
+#define APPLE_DWC3_CIO_PM_LC_TIMER_VALUE	0xa
+#define APPLE_DWC3_CIO_PM_ENTRY_TIMER		GENMASK(7, 0)
+#define APPLE_DWC3_CIO_PM_ENTRY_TIMER_VALUE	0x10
+
+static void dwc3_apple_mask(void __iomem *regs, u32 offset, u32 mask, u32 value)
+{
+	u32 reg = readl(regs + (offset - APPLE_DWC3_REGS_START));
+
+	reg &= ~mask;
+	reg |= value;
+	writel(reg, regs + (offset - APPLE_DWC3_REGS_START));
+}
+
+static void dwc3_apple_setup_cio(void __iomem *regs)
+{
+	writel(APPLE_DWC3_CIO_LFPS_VALUE,
+	       regs + (APPLE_DWC3_CIO_LFPS - APPLE_DWC3_REGS_START));
+	writel(APPLE_DWC3_CIO_BW_NGT_VALUE,
+	       regs + (APPLE_DWC3_CIO_BW_NGT - APPLE_DWC3_REGS_START));
+	dwc3_apple_mask(regs, APPLE_DWC3_CIO_LINK_TIMER,
+			APPLE_DWC3_CIO_PENDING_HP_TIMER,
+			FIELD_PREP(APPLE_DWC3_CIO_PENDING_HP_TIMER,
+				   APPLE_DWC3_CIO_PENDING_HP_TIMER_VALUE));
+	dwc3_apple_mask(regs, APPLE_DWC3_CIO_LINK_TIMER,
+			APPLE_DWC3_CIO_PM_LC_TIMER,
+			FIELD_PREP(APPLE_DWC3_CIO_PM_LC_TIMER,
+				   APPLE_DWC3_CIO_PM_LC_TIMER_VALUE));
+	dwc3_apple_mask(regs, APPLE_DWC3_CIO_LINK_TIMER,
+			APPLE_DWC3_CIO_PM_ENTRY_TIMER,
+			FIELD_PREP(APPLE_DWC3_CIO_PM_ENTRY_TIMER,
+				   APPLE_DWC3_CIO_PM_ENTRY_TIMER_VALUE));
+}
+
+static int dwc3_apple_pre_init(struct udevice *dev, enum usb_dr_mode mode)
+{
+	struct phy phy;
+	int ret;
+
+	/* USB2 PHY must be in the target mode before the DWC3 touches it */
+	ret = generic_phy_get_by_name(dev, "usb2-phy", &phy);
+	if (ret) {
+		dev_warn(dev, "no usb2-phy (err %d); mode not set\n", ret);
+		return 0;
+	}
+
+	if (mode == USB_DR_MODE_PERIPHERAL || mode == USB_DR_MODE_OTG)
+		ret = generic_phy_set_mode(&phy, PHY_MODE_USB_DEVICE, 0);
+	else if (mode == USB_DR_MODE_HOST)
+		ret = generic_phy_set_mode(&phy, PHY_MODE_USB_HOST, 0);
+	if (ret)
+		dev_err(dev, "usb2-phy set_mode failed (err %d)\n", ret);
+
+	return ret;
+}
+
+static void dwc3_apple_post_init(struct udevice *dev, enum usb_dr_mode mode)
+{
+	void __iomem *regs;
+	fdt_size_t size;
+	fdt_addr_t base;
+
+	base = dev_read_addr_size_name(dev, "dwc3-apple", &size);
+	if (base == FDT_ADDR_T_NONE) {
+		dev_warn(dev, "no 'dwc3-apple' reg region; CIO not configured\n");
+		return;
+	}
+
+	regs = map_physmem(base, size ? size : 0x100, MAP_NOCACHE);
+	dwc3_apple_setup_cio(regs);
+	unmap_physmem(regs, MAP_NOCACHE);
+}
+
+struct dwc3_glue_ops apple_ops = {
+	.glue_get_ctrl_dev = dwc3_flat_dt_get_ctrl_dev,
+	.glue_pre_init = dwc3_apple_pre_init,
+	.glue_post_init = dwc3_apple_post_init,
+};
+
 static int dwc3_glue_bind_common(struct udevice *parent, ofnode node)
 {
 	const char *name = ofnode_get_name(node);
@@ -726,6 +848,10 @@ static const struct udevice_id dwc3_glue_ids[] = {
 	{ .compatible = "rockchip,rk3588-dwc3", .data = (ulong)&rk_ops },
 	{ .compatible = "qcom,dwc3", .data = (ulong)&qcom_ops },
 	{ .compatible = "qcom,snps-dwc3", .data = (ulong)&qcom_flat_dt_ops },
+	{ .compatible = "apple,t8103-dwc3", .data = (ulong)&apple_ops },
+	{ .compatible = "apple,t8112-dwc3", .data = (ulong)&apple_ops },
+	{ .compatible = "apple,t6000-dwc3", .data = (ulong)&apple_ops },
+	{ .compatible = "apple,t6020-dwc3", .data = (ulong)&apple_ops },
 	{ .compatible = "fsl,imx8mp-dwc3", .data = (ulong)&imx8mp_ops },
 	{ .compatible = "fsl,imx8mq-dwc3" },
 	{ .compatible = "intel,tangier-dwc3" },

@@ -24,6 +24,12 @@ struct dwc3_glue_ops {
 	int (*glue_get_ctrl_dev)(struct udevice *parent, ofnode *node);
 	void (*glue_configure)(struct udevice *dev, int index,
 			       enum usb_dr_mode mode);
+	/* Called in the child probe after the PHYs are powered but before
+	 * dwc3_init() performs the core soft reset. */
+	int (*glue_pre_init)(struct udevice *dev, enum usb_dr_mode mode);
+	/* Called in the child probe after dwc3_init(); registers programmed
+	 * here survive the core soft reset. */
+	void (*glue_post_init)(struct udevice *dev, enum usb_dr_mode mode);
 };
 
 int dwc3_glue_bind(struct udevice *parent);
